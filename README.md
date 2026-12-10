@@ -3,7 +3,9 @@
 Turn your localhost dev servers on and off from one page.
 
 - One file, Python standard library only. No install, no dependencies.
-- Register your servers once (name, command, folder, port), then Start / Stop / Restart with a click.
+- Every dev server you run from a project folder is picked up automatically (name from the folder, start command, port) and stays listed after it stops, so you can start it again with a click. Or register one by hand.
+- Start opens the site in your browser once it is up (the app brings an already open tab to the front instead of opening another).
+- Each server owns its port: a port another server owns is refused, and portdeck suggests a free one.
 - Live log for each server.
 - Shows other dev servers already listening (node, python, ...) by name, taken from their project folder, and lets you stop them.
 - Quitting portdeck stops the servers it started (use `--keep` to leave them running).
@@ -25,8 +27,9 @@ Your browser opens at `http://127.0.0.1:7979`.
 open build/portdeck.app # or move it to /Applications first
 ```
 
-A server icon appears in the menu bar. Click it to see and switch your servers; right-click for
-"Open in Browser", "Launch at Login" (off unless you turn it on) and "Quit" (stops the servers it started).
+portdeck shows up in the Dock with a window listing all your servers, and as a menu bar icon whose panel lists the
+running ones. Closing the window keeps it in the menu bar; Cmd+Q quits and stops the servers it started.
+Right-click the menu bar icon for "Launch at Login" (off unless you turn it on).
 
 Options:
 
@@ -54,9 +57,9 @@ Other clients (JSON config):
 
 portdeck tells the assistant to register every web server it creates or runs, with a clear name and its port. So when an AI builds you a server, it shows up on your portdeck page by name, ready to switch on and off. You can also ask: "start my api server", "why did web crash? check its log".
 
-`add_server` with an existing name or port updates that entry instead of adding a duplicate.
+`add_server` with an existing name updates that entry instead of adding a duplicate. Without a port it gets a free one, passed to the server as `PORT`.
 
-Tools: `list_servers`, `list_ports`, `add_server`, `start_server`, `stop_server`, `restart_server`, `server_log`.
+Tools: `list_servers`, `list_ports`, `free_port`, `add_server`, `start_server`, `stop_server`, `restart_server`, `server_log`.
 The web page and the MCP mode share the same server list. Servers started by the AI keep running after the AI session ends; stop them from the page or ask the AI.
 
 Note: `add_server` + `start_server` means the AI can run shell commands on your machine. Only connect portdeck to assistants you would also let use your terminal.

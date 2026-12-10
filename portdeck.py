@@ -5,9 +5,11 @@ Standard library only. macOS and Linux (needs `lsof`).
 Run:  python3 portdeck.py            then open http://127.0.0.1:7979
 """
 import argparse
+import fcntl
 import json
 import os
 import pwd
+import re
 import secrets
 import signal
 import subprocess
@@ -24,6 +26,29 @@ LOGS = HOME / "logs"
 TOKEN = secrets.token_urlsafe(24)  # new every run; only the page we serve knows it
 PROCS = {}  # server id -> Popen, for servers started by this portdeck run
 LOCK = threading.Lock()
+
+
+class _ConfigLock:
+    """One writer at a time for servers.json, across threads and processes (app, MCP, terminal)."""
+    def __init__(self):
+        self.rlock, self.depth, self.file = threading.RLock(), 0, None
+
+    def __enter__(self):
+        self.rlock.acquire()
+        self.depth += 1
+        if self.depth == 1:
+            HOME.mkdir(parents=True, exist_ok=True)
+            self.file = open(HOME / ".lock", "w")
+            fcntl.flock(self.file, fcntl.LOCK_EX)
+
+    def __exit__(self, *exc):
+        self.depth -= 1
+        if self.depth == 0:
+            self.file.close()  # closing releases the flock
+        self.rlock.release()
+
+
+CFG = _ConfigLock()
 ALLOWED_HOSTS = set()
 DEFAULT_PORT = 7979
 
@@ -39,7 +64,9 @@ def load():
 
 def save(servers):
     HOME.mkdir(parents=True, exist_ok=True)
-    CONFIG.write_text(json.dumps(servers, indent=2, ensure_ascii=False))
+    tmp = CONFIG.with_suffix(".tmp")
+    tmp.write_text(json.dumps(servers, indent=2, ensure_ascii=False))
+    os.replace(tmp, CONFIG)  # readers never see a half-written file
 
 
 def find(sid):
@@ -86,7 +113,85 @@ def listening():
         # a dev server usually runs inside its project folder: use that as its name
         r["name"] = folder_name(d) if d and d not in ("/", home) else r["cmd"]
         r["cwd"] = d
+        r["dev"] = bool(DEV_RE.match(r["cmd"]))
     return rows
+
+
+DEV_RE = re.compile(r"(node|python|ruby|java|deno|bun|php|dotnet|uvicorn|gunicorn|puma|rails|nginx|httpd|"
+                    r"caddy|vite|esbuild|hugo|jekyll|flask)", re.I)
+
+
+def norm(d):
+    return os.path.realpath(os.path.expanduser(d)) if d else ""
+
+
+def command_of(pid, cwd):
+    """The command line a running server was started with, made relative to its folder."""
+    try:
+        cmd = subprocess.run(["ps", "-ww", "-o", "command=", "-p", str(pid)], capture_output=True, text=True,
+                             timeout=5, env=dict(os.environ, LC_ALL="en_US.UTF-8")).stdout.strip()
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    exe, _, rest = cmd.partition(" ")
+    base = os.path.basename(exe)
+    if base.lower().startswith("python"):
+        exe = "python3"  # macOS reports the framework binary path
+    elif base == "node":
+        exe = "node"
+    # ponytail: ps joins argv with spaces, so arguments that contained spaces lose their quoting
+    return f"{exe} {rest}".replace(cwd + "/", "").strip()
+
+
+SEEN = set()  # (folder, port) already looked at this run
+
+
+def adopt(rows):
+    """Remember dev servers the user runs from a project folder, so they stay listed after they stop."""
+    with CFG:
+        _adopt(rows)
+
+
+def _adopt(rows):
+    home = str(Path.home())
+    servers, ignored = load(), set(map(tuple, load_ignored()))
+    known = {(norm(s.get("cwd")), s.get("port")) for s in servers}
+    names = {s["name"].lower() for s in servers}
+    changed = False
+    for r in rows:
+        key = (norm(r["cwd"]), r["port"])
+        if key in SEEN or key in known or key in ignored:
+            continue
+        SEEN.add(key)
+        d = r["cwd"]
+        if not r["dev"] or not d.startswith(home + "/") or "/Library/" in d or "/." in d:
+            continue
+        cmd = command_of(r["pid"], d)
+        args = cmd.split()
+        if not cmd or any(x == "portdeck.py" or x.endswith("/portdeck.py") for x in args) or "mcp" in cmd.lower():
+            continue
+        name = r["name"] if r["name"].lower() not in names else f"{r['name']}:{r['port']}"
+        servers.append({"id": secrets.token_hex(4), "name": name, "cmd": cmd, "cwd": d, "port": r["port"]})
+        names.add(name.lower())
+        known.add(key)
+        changed = True
+    if changed:
+        save(servers)
+
+
+IGNORED = HOME / "ignored.json"  # auto-found servers the user deleted: never re-add them
+
+
+def load_ignored():
+    try:
+        return json.loads(IGNORED.read_text())
+    except FileNotFoundError:
+        return []
+
+
+def ignore(s):
+    if s.get("port"):  # caller holds CFG
+        HOME.mkdir(parents=True, exist_ok=True)
+        IGNORED.write_text(json.dumps(load_ignored() + [[norm(s.get("cwd")), s["port"]]]))
 
 
 GENERIC = {"web", "app", "frontend", "backend", "server", "client", "api", "src", "site", "www", "dist"}
@@ -140,6 +245,10 @@ def start(s):
         cwd = os.path.expanduser(s.get("cwd") or "~")
         if not os.path.isdir(cwd):
             raise ValueError(f"folder not found: {cwd}")
+        if s.get("port"):
+            other = [r for r in listening() if r["port"] == s["port"] and norm(r["cwd"]) != norm(cwd)]
+            if other:
+                raise ValueError(f"port {s['port']} is in use by {other[0]['name']}; stop it first")
         LOGS.mkdir(parents=True, exist_ok=True)
         env = dict(os.environ, PYTHONUNBUFFERED="1")  # live logs for Python servers
         if s.get("port"):
@@ -174,19 +283,22 @@ def stop(s):
 
 
 def state():
-    ports = listening()
-    by_port = {}
-    for r in ports:
-        by_port.setdefault(r["port"], r)
+    ports = [r for r in listening() if r["pid"] != os.getpid()]
+    adopt(ports)
     servers = []
     for s in load():
         p = PROCS.get(s["id"])
         alive = bool(p and p.poll() is None)
-        hit = by_port.get(s.get("port"))
+        on_port = [r for r in ports if s.get("port") and r["port"] == s["port"]]
+        # the port only counts as this server if the listener runs in this server's folder
+        mine = [r for r in on_port if alive or not s.get("cwd") or norm(r["cwd"]) == norm(s["cwd"])]
+        hit = mine[0] if mine else None
         if hit or (alive and not s.get("port")):
             status = "on"
         elif alive:
             status = "starting"
+        elif on_port:
+            status = "busy"
         else:
             status = "off"
         servers.append({
@@ -194,8 +306,10 @@ def state():
             "status": status,
             "pid": hit["pid"] if hit else (p.pid if alive else None),
             "exit": p.returncode if p and not alive else None,
+            "busy_by": on_port[0]["name"] if status == "busy" else None,
         })
-    return {"servers": servers, "ports": [r for r in ports if r["pid"] != os.getpid()]}
+    servers.sort(key=lambda x: (x["status"] == "off", x["name"].lower()))  # running first
+    return {"servers": servers, "ports": ports}
 
 
 def tail(sid, n=300):
@@ -215,17 +329,34 @@ def add(body):
     port = int(port) if str(port or "").strip() else None
     if port is not None and not 0 < port < 65536:
         raise ValueError("port must be 1-65535")
-    servers = load()
     entry = {"name": name, "cmd": cmd, "cwd": str(body.get("cwd") or "").strip(), "port": port}
-    # same name or same port = same server: update it instead of adding a duplicate
-    for s in servers:
-        if s["name"].lower() == name.lower() or (port and s.get("port") == port):
-            s.update(entry)
+    with CFG:
+        servers = load()
+        # same name, or same port in the same folder = same server: update it instead of adding a duplicate
+        target = next((s for s in servers if s["name"].lower() == name.lower() or (
+            port and entry["cwd"] and s.get("port") == port and norm(s.get("cwd")) == norm(entry["cwd"]))), None)
+        if port:  # every server keeps its own port
+            owner = next((s for s in servers if s.get("port") == port and s is not target), None)
+            if owner:
+                raise ValueError(f"port {port} belongs to {owner['name']}; free port: {free_port()}")
+            busy = [r for r in listening() if r["port"] == port and norm(r["cwd"]) != norm(entry["cwd"])]
+            if busy:
+                raise ValueError(f"port {port} is in use by {busy[0]['name']}; free port: {free_port()}")
+        if target:
+            target.update(entry)
             save(servers)
-            return s
-    entry["id"] = secrets.token_hex(4)
-    save(servers + [entry])
-    return entry
+            return target
+        entry["id"] = secrets.token_hex(4)
+        save(servers + [entry])
+        return entry
+
+
+def free_port(start=4300):
+    """First port that no registered server owns and nothing listens on."""
+    taken = {s.get("port") for s in load()} | {r["port"] for r in listening()} | {DEFAULT_PORT}
+    while start in taken:
+        start += 1
+    return start
 
 
 # ---------- MCP (lets AI assistants drive portdeck) ----------
@@ -239,9 +370,11 @@ _SERVER = {"server": {"type": "string", "description": "server id or name"}}
 TOOLS = [
     _tool("list_servers", "List registered localhost servers with status (on, starting, off), port and pid."),
     _tool("list_ports", "List every process listening on a TCP port."),
-    _tool("add_server", "Register (or update, matched by name or port) a web/dev server so the user can "
-          "turn it on and off from the portdeck page. Call this whenever you create or run a server. "
-          "Use a short, clear project name: the user identifies servers by name. Always set the port.", {
+    _tool("free_port", "Get a port no other server owns or uses. Call this before picking a port for a new server."),
+    _tool("add_server", "Register (or update, matched by name) a web/dev server so the user can turn it on and "
+          "off from the portdeck page. Call this whenever you create or run a server. Use a short, clear project "
+          "name: the user identifies servers by name. Ports are unique: a port another server owns is refused. "
+          "Leave port out to get a free one; portdeck passes it to the server as the PORT environment variable.", {
         "name": {"type": "string"},
         "cmd": {"type": "string", "description": "shell command, e.g. npm run dev"},
         "cwd": {"type": "string", "description": "project folder, e.g. ~/code/app"},
@@ -272,7 +405,11 @@ def mcp_call(name, a):
         return state()["servers"]
     if name == "list_ports":
         return listening()
+    if name == "free_port":
+        return {"port": free_port()}
     if name == "add_server":
+        if not a.get("port"):
+            a = dict(a, port=free_port())
         return add(a)
     if name not in ("start_server", "stop_server", "restart_server", "server_log"):
         raise ValueError(f"unknown tool {name!r}")
@@ -295,7 +432,9 @@ INSTRUCTIONS = (
     "portdeck is the user's switchboard for local web servers. Whenever you create, set up or run a "
     "web server, dev server or API for the user, register it with add_server (clear project name, the "
     "start command, the project folder, the port), then start it with start_server instead of running "
-    "it yourself in the background. The user turns servers on and off by name on the portdeck page "
+    "it yourself in the background. Never reuse a port another server owns: get one from free_port and "
+    "make the server read the PORT environment variable (or pass the port in its command). Don't run "
+    "servers yourself in the background. The user turns servers on and off by name on the portdeck page "
     f"(http://127.0.0.1:{DEFAULT_PORT})."
 )
 
@@ -364,7 +503,7 @@ class Handler(BaseHTTPRequestHandler):
         if not self.allowed():
             return
         parts = self.path.strip("/").split("/")
-        if self.path == "/":
+        if self.path.split("?")[0] == "/":
             self.reply(200, PAGE.replace("__TOKEN__", TOKEN).encode(), "text/html; charset=utf-8")
         elif self.path == "/api/state":
             self.reply(200, state())
@@ -401,7 +540,9 @@ class Handler(BaseHTTPRequestHandler):
                     start(s)
                 elif action == "delete":
                     stop(s)
-                    save([x for x in load() if x["id"] != s["id"]])
+                    with CFG:
+                        ignore(s)
+                        save([x for x in load() if x["id"] != s["id"]])
                 else:
                     raise ValueError("unknown action")
             else:
@@ -429,7 +570,7 @@ h2{font-size:13px;text-transform:uppercase;letter-spacing:.08em;color:var(--dim)
 .row:first-child{border-top:0}
 .dot{width:10px;height:10px;border-radius:50%;background:var(--off)}
 .dot.on{background:var(--on);box-shadow:0 0 8px var(--on)}
-.dot.starting{background:var(--start)}
+.dot.starting,.dot.busy{background:var(--start)}
 .name{font-weight:600}
 .meta{color:var(--dim);font:12px/1.4 ui-monospace,SFMono-Regular,Menlo,monospace;word-break:break-all}
 .meta a{color:var(--accent)}
@@ -445,16 +586,25 @@ input{font:inherit;font-size:13px;padding:7px 9px;border-radius:7px;border:1px s
 pre{margin:0;padding:12px 14px;max-height:360px;overflow:auto;font:12px/1.45 ui-monospace,Menlo,monospace;white-space:pre-wrap;word-break:break-all}
 .loghead{display:flex;justify-content:space-between;align-items:center;padding:8px 14px;border-bottom:1px solid var(--line)}
 #err{color:var(--danger);min-height:20px;margin-top:8px}
+summary{font-size:13px;font-weight:700;text-transform:uppercase;letter-spacing:.08em;color:var(--dim);margin:32px 0 10px;cursor:pointer}
+summary:hover{color:var(--text)}
+.top{display:flex;justify-content:space-between;align-items:center;gap:8px}
+#openfull{display:none}
+/* compact = menu bar popover: running servers only */
+body.compact main{padding:14px 12px 20px}
+body.compact .sub,body.compact #addbox,body.compact #allwrap{display:none}
+body.compact h1{font-size:16px}
+body.compact h2{margin-top:16px}
 @media (max-width:700px){form{grid-template-columns:1fr}.row{grid-template-columns:14px 1fr}.btns{grid-column:1/-1;justify-content:flex-start}}
 </style></head><body><main>
-<h1>portdeck</h1>
+<div class="top"><h1>portdeck</h1><button id="openfull">Open window</button></div>
 <p class="sub">Your localhost servers, one click on or off.</p>
 <div id="err" role="alert"></div>
 
-<h2>My servers</h2>
+<h2 id="mine">Web servers</h2>
 <div class="card" id="servers"></div>
 
-<h2>Add server</h2>
+<details id="addbox"><summary>Add server</summary>
 <div class="card"><form id="add">
   <input name="name" placeholder="Name" aria-label="Name" required>
   <input name="cmd" placeholder="Command, e.g. npm run dev" aria-label="Command" required>
@@ -462,17 +612,20 @@ pre{margin:0;padding:12px 14px;max-height:360px;overflow:auto;font:12px/1.45 ui-
   <input name="port" placeholder="Port" aria-label="Port" inputmode="numeric">
   <button class="primary">Add</button>
 </form></div>
+</details>
 
 <div id="logbox" hidden>
   <h2>Log</h2>
   <div class="card"><div class="loghead"><span id="logname"></span><button id="logclose">Close</button></div><pre id="log"></pre></div>
 </div>
 
-<h2>Other listening ports <label class="sub" style="text-transform:none;letter-spacing:0;font-weight:400"><input type="checkbox" id="all"> show all apps</label></h2>
+<h2>Other apps on ports <label id="allwrap" class="sub" style="text-transform:none;letter-spacing:0;font-weight:400"><input type="checkbox" id="all"> show all apps</label></h2>
 <div class="card" id="ports"></div>
 </main>
 <script>
 const TOKEN = "__TOKEN__";
+const COMPACT = new URLSearchParams(location.search).has("compact");
+const NATIVE = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.portdeck;
 const $ = (s) => document.querySelector(s);
 const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 let logId = null, logName = "";
@@ -498,10 +651,12 @@ async function act(fn) {
 const link = (port) => port ? `<a href="http://localhost:${port}" target="_blank" rel="noopener">localhost:${port}</a>` : "no port";
 
 function renderServers(list) {
-  if (!list.length) return `<div class="empty">No servers yet. Add one below.</div>`;
+  if (COMPACT) list = list.filter((s) => s.status !== "off");
+  if (!list.length) return `<div class="empty">${COMPACT ? "Nothing running." : "No web servers yet. Run one from a project folder and it shows up here, or add one below."}</div>`;
   return list.map((s) => {
-    const on = s.status !== "off";
-    const label = {on: "running", starting: "starting…", off: s.exit != null ? `stopped (exit ${s.exit})` : "stopped"}[s.status];
+    const on = s.status === "on" || s.status === "starting";
+    const label = {on: "running", starting: "starting…", busy: `port taken by ${esc(s.busy_by)}`,
+                   off: s.exit != null ? `stopped (exit ${s.exit})` : "stopped"}[s.status];
     return `<div class="row">
       <span class="dot ${s.status}" title="${label}"></span>
       <div><div class="name">${esc(s.name)} <span class="meta">· ${label}${s.pid ? " · pid " + s.pid : ""}</span></div>
@@ -515,10 +670,8 @@ function renderServers(list) {
   }).join("");
 }
 
-// ponytail: name allowlist for "dev servers"; anything else shows with "show all apps"
-const DEV = /^(node|python|ruby|java|deno|bun|php|dotnet|uvicorn|gunicorn|puma|rails|nginx|httpd|caddy|postgres|mysqld|redis|mongod|com\.docker|docker|vite|esbuild|hugo|jekyll|flask)/i;
 function renderPorts(ports, mine) {
-  const rest = ports.filter((p) => !mine.has(p.port) && ($("#all").checked || DEV.test(p.cmd)));
+  const rest = ports.filter((p) => !mine.has(p.port) && ($("#all").checked || p.dev));
   if (!rest.length) return `<div class="empty">Nothing else is listening.</div>`;
   return rest.map((p) => `<div class="row">
       <span class="dot on"></span>
@@ -536,17 +689,42 @@ async function refresh() {
     set($("#ports"), renderPorts(st.ports, new Set(st.servers.map((s) => s.port).filter(Boolean))));
     if (logId) {
       const pre = $("#log"), atBottom = pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 4;
-      pre.textContent = await api(`/api/servers/${logId}/log`) || "(empty)";
+      pre.textContent = await api(`/api/servers/${logId}/log`) ||
+        "No log yet. portdeck records the output of servers it starts itself.\n" +
+        "This one was started somewhere else (a terminal, an AI session). Press Restart to run it through portdeck.";
       if (atBottom) pre.scrollTop = pre.scrollHeight;
     }
   } catch (e) { $("#err").textContent = "portdeck is not reachable: " + e.message; }
 }
 
+async function openWhenUp(id, tab) {
+  for (let i = 0; i < 60; i++) {  // up to 30 s
+    const s = (await api("/api/state")).servers.find((x) => x.id === id);
+    if (s && s.port && s.status === "on") {
+      const url = `http://localhost:${s.port}`;
+      if (NATIVE) NATIVE.postMessage({url}); else tab.location.href = url;
+      return;
+    }
+    if (!s || !s.port || s.status === "off" || s.status === "busy") break;  // crashed: Log shows why
+    await new Promise((r) => setTimeout(r, 500));
+  }
+  if (tab) tab.close();
+}
+
 document.addEventListener("click", (e) => {
   const b = e.target.closest("button");
   if (!b) return;
-  if (b.dataset.act) {
-    if (b.dataset.act === "delete" && !confirm("Delete this server from the list?")) return;
+  if (b.dataset.act === "start" || b.dataset.act === "restart") {
+    // open a tab now (inside the click, so it is not blocked), point it at the site once it is up
+    const tab = NATIVE ? null : window.open("about:blank", "_blank");
+    act(async () => {
+      try {
+        await api(`/api/servers/${b.dataset.id}/${b.dataset.act}`, {});
+        await openWhenUp(b.dataset.id, tab);
+      } catch (err) { if (tab) tab.close(); throw err; }
+    });
+  } else if (b.dataset.act) {
+    if (b.dataset.act === "delete" && !confirm("Stop this server and remove it from the list? Your project files stay. It won't be added back automatically.")) return;
     act(() => api(`/api/servers/${b.dataset.id}/${b.dataset.act}`, {}));
   } else if (b.dataset.kill) {
     if (!confirm(`Stop ${b.dataset.name} (pid ${b.dataset.kill})?`)) return;
@@ -562,6 +740,8 @@ $("#add").onsubmit = (e) => {
   const form = e.target, body = Object.fromEntries(new FormData(form));
   act(async () => { await api("/api/servers", body); form.reset(); });
 };
+if (COMPACT) { document.body.classList.add("compact"); $("#mine").textContent = "Running"; }
+if (NATIVE && COMPACT) { $("#openfull").style.display = "inline-block"; $("#openfull").onclick = () => NATIVE.postMessage("open"); }
 refresh();
 setInterval(refresh, 2000);
 </script></body></html>

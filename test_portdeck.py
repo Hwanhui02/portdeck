@@ -40,8 +40,33 @@ assert r[6]["result"]["isError"] is True
 assert "add_server" in r[1]["result"]["instructions"]
 
 # add_server twice with same name or port updates instead of duplicating
-a = portdeck.add({"name": "api", "cmd": "x", "port": 9001})
-b = portdeck.add({"name": "API", "cmd": "y", "port": 9001})
-c = portdeck.add({"name": "renamed", "cmd": "z", "port": 9001})
+a = portdeck.add({"name": "api", "cmd": "x", "cwd": "/tmp", "port": 9001})
+b = portdeck.add({"name": "API", "cmd": "y", "cwd": "/tmp", "port": 9001})
+c = portdeck.add({"name": "renamed", "cmd": "z", "cwd": "/tmp", "port": 9001})
 assert a["id"] == b["id"] == c["id"] and [s["name"] for s in portdeck.load()].count("renamed") == 1
+# command line of a running process, relative to its folder
+assert portdeck.command_of(os.getpid(), os.getcwd()) == "python3 test_portdeck.py", portdeck.command_of(os.getpid(), os.getcwd())
+
+# a server found running in a home project folder is remembered; deleting it keeps it away
+d = tempfile.mkdtemp(dir=os.path.expanduser("~"))
+try:
+    row = {"pid": os.getpid(), "cmd": "Python", "port": 8188, "addr": "*", "cwd": d, "dev": True, "name": "proj"}
+    portdeck.adopt([row])
+    got = [s for s in portdeck.load() if s["port"] == 8188]
+    assert len(got) == 1 and got[0]["cwd"] == d and got[0]["cmd"].startswith("python3"), got
+    portdeck.ignore(got[0])
+    portdeck.save([s for s in portdeck.load() if s["port"] != 8188])
+    portdeck.SEEN.clear()
+    portdeck.adopt([row])
+    assert not [s for s in portdeck.load() if s["port"] == 8188], "deleted server came back"
+finally:
+    os.rmdir(d)
+# ports are unique per server
+portdeck.add({"name": "one", "cmd": "x", "port": 9100})
+try:
+    portdeck.add({"name": "two", "cmd": "x", "port": 9100})
+    raise AssertionError("duplicate port accepted")
+except ValueError as e:
+    assert "belongs to one" in str(e)
+assert portdeck.free_port(9100) == 9101
 print("ok")
