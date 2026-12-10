@@ -2,7 +2,7 @@
 """portdeck: start, stop and watch your localhost dev servers from one page.
 
 Standard library only. macOS and Linux (needs `lsof`).
-Run:  python3 portdeck.py            then open http://127.0.0.1:7777
+Run:  python3 portdeck.py            then open http://127.0.0.1:7979
 """
 import argparse
 import json
@@ -24,6 +24,7 @@ TOKEN = secrets.token_urlsafe(24)  # new every run; only the page we serve knows
 PROCS = {}  # server id -> Popen, for servers started by this portdeck run
 LOCK = threading.Lock()
 ALLOWED_HOSTS = set()
+DEFAULT_PORT = 7979
 
 
 # ---------- config ----------
@@ -76,7 +77,44 @@ def listening():
         ).stdout
     except (OSError, subprocess.TimeoutExpired):
         return []
-    return parse_lsof(out)
+    rows = parse_lsof(out)
+    dirs = cwds({r["pid"] for r in rows})
+    home = str(Path.home())
+    for r in rows:
+        d = dirs.get(r["pid"], "")
+        # a dev server usually runs inside its project folder: use that as its name
+        r["name"] = folder_name(d) if d and d not in ("/", home) else r["cmd"]
+        r["cwd"] = d
+    return rows
+
+
+GENERIC = {"web", "app", "frontend", "backend", "server", "client", "api", "src", "site", "www", "dist"}
+
+
+def folder_name(d):
+    """~/code/shop/web -> shop/web: a bare "web" says nothing."""
+    p = Path(d)
+    return f"{p.parent.name}/{p.name}" if p.name.lower() in GENERIC else p.name
+
+
+def cwds(pids):
+    """pid -> working directory, one lsof call."""
+    if not pids:
+        return {}
+    try:
+        out = subprocess.run(
+            ["lsof", "-a", "-p", ",".join(map(str, pids)), "-d", "cwd", "-Fpn"],
+            capture_output=True, text=True, timeout=5,
+        ).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return {}
+    res, pid = {}, None
+    for line in out.splitlines():
+        if line[:1] == "p":
+            pid = int(line[1:])
+        elif line[:1] == "n" and pid:
+            res[pid] = line[1:]
+    return res
 
 
 def signal_pid(pid, sig, group=False):
@@ -172,10 +210,14 @@ def add(body):
     if port is not None and not 0 < port < 65536:
         raise ValueError("port must be 1-65535")
     servers = load()
-    entry = {
-        "id": secrets.token_hex(4), "name": name, "cmd": cmd,
-        "cwd": str(body.get("cwd") or "").strip(), "port": port,
-    }
+    entry = {"name": name, "cmd": cmd, "cwd": str(body.get("cwd") or "").strip(), "port": port}
+    # same name or same port = same server: update it instead of adding a duplicate
+    for s in servers:
+        if s["name"].lower() == name.lower() or (port and s.get("port") == port):
+            s.update(entry)
+            save(servers)
+            return s
+    entry["id"] = secrets.token_hex(4)
     save(servers + [entry])
     return entry
 
@@ -191,7 +233,9 @@ _SERVER = {"server": {"type": "string", "description": "server id or name"}}
 TOOLS = [
     _tool("list_servers", "List registered localhost servers with status (on, starting, off), port and pid."),
     _tool("list_ports", "List every process listening on a TCP port."),
-    _tool("add_server", "Register a dev server. Set port when known: status and stop rely on it.", {
+    _tool("add_server", "Register (or update, matched by name or port) a web/dev server so the user can "
+          "turn it on and off from the portdeck page. Call this whenever you create or run a server. "
+          "Use a short, clear project name: the user identifies servers by name. Always set the port.", {
         "name": {"type": "string"},
         "cmd": {"type": "string", "description": "shell command, e.g. npm run dev"},
         "cwd": {"type": "string", "description": "project folder, e.g. ~/code/app"},
@@ -241,6 +285,15 @@ def mcp_call(name, a):
     return dict(status_of(s["id"]), log=tail(s["id"], 20))
 
 
+INSTRUCTIONS = (
+    "portdeck is the user's switchboard for local web servers. Whenever you create, set up or run a "
+    "web server, dev server or API for the user, register it with add_server (clear project name, the "
+    "start command, the project folder, the port), then start it with start_server instead of running "
+    "it yourself in the background. The user turns servers on and off by name on the portdeck page "
+    f"(http://127.0.0.1:{DEFAULT_PORT})."
+)
+
+
 def run_mcp(stdin=sys.stdin, stdout=sys.stdout):
     """MCP over stdio: newline-delimited JSON-RPC 2.0. Servers it starts keep running after it exits."""
     for line in stdin:
@@ -255,7 +308,8 @@ def run_mcp(stdin=sys.stdin, stdout=sys.stdout):
         if method == "initialize":
             reply["result"] = {"protocolVersion": p.get("protocolVersion", "2025-06-18"),
                                "capabilities": {"tools": {}},
-                               "serverInfo": {"name": "portdeck", "version": "0.2.0"}}
+                               "serverInfo": {"name": "portdeck", "version": "0.3.0"},
+                               "instructions": INSTRUCTIONS}
         elif method == "ping":
             reply["result"] = {}
         elif method == "tools/list":
@@ -462,8 +516,8 @@ function renderPorts(ports, mine) {
   if (!rest.length) return `<div class="empty">Nothing else is listening.</div>`;
   return rest.map((p) => `<div class="row">
       <span class="dot on"></span>
-      <div><div class="name">${link(p.port)}</div><div class="meta">${esc(p.cmd)} · pid ${p.pid} · ${esc(p.addr)}</div></div>
-      <div class="btns"><button class="stop" data-kill="${p.pid}" data-name="${esc(p.cmd)}">Stop</button></div>
+      <div><div class="name">${esc(p.name)}</div><div class="meta">${link(p.port)} · ${esc(p.cmd)} · pid ${p.pid}${p.cwd ? " · " + esc(p.cwd) : ""}</div></div>
+      <div class="btns"><button class="stop" data-kill="${p.pid}" data-name="${esc(p.name)}">Stop</button></div>
     </div>`).join("");
 }
 
@@ -508,15 +562,51 @@ setInterval(refresh, 2000);
 """
 
 
+LABEL = "io.github.portdeck"
+PLIST = Path.home() / "Library" / "LaunchAgents" / f"{LABEL}.plist"
+
+
+def launch_agent(install, port):
+    """Run portdeck in the background from login on, restarted if it dies (macOS launchd)."""
+    if sys.platform != "darwin":
+        sys.exit("--install is macOS only; on Linux use a systemd user service")
+    import plistlib
+    domain = f"gui/{os.getuid()}"
+    subprocess.run(["launchctl", "bootout", domain, str(PLIST)], capture_output=True)
+    if not install:
+        PLIST.unlink(missing_ok=True)
+        print("portdeck no longer starts at login")
+        return
+    HOME.mkdir(parents=True, exist_ok=True)
+    env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "SHELL": os.environ.get("SHELL", "/bin/zsh")}
+    if os.environ.get("PORTDECK_HOME"):
+        env["PORTDECK_HOME"] = os.environ["PORTDECK_HOME"]
+    PLIST.parent.mkdir(parents=True, exist_ok=True)
+    PLIST.write_bytes(plistlib.dumps({
+        "Label": LABEL,
+        "ProgramArguments": [sys.executable, os.path.abspath(__file__), "--no-browser", "--port", str(port)],
+        "EnvironmentVariables": env,  # launchd has a bare PATH; keep the one npm/python came from
+        "RunAtLoad": True,
+        "KeepAlive": True,
+        "StandardErrorPath": str(HOME / "portdeck.err.log"),
+    }))
+    subprocess.run(["launchctl", "bootstrap", domain, str(PLIST)], check=True)
+    print(f"portdeck is always on now: http://127.0.0.1:{port}  (undo: --uninstall)")
+
+
 def main():
     ap = argparse.ArgumentParser(description="Start and stop your localhost dev servers from one page.")
-    ap.add_argument("--port", type=int, default=7777)
+    ap.add_argument("--port", type=int, default=DEFAULT_PORT)
     ap.add_argument("--no-browser", action="store_true")
     ap.add_argument("--keep", action="store_true", help="leave servers running when portdeck quits")
     ap.add_argument("--mcp", action="store_true", help="run as an MCP server on stdio for AI assistants")
+    ap.add_argument("--install", action="store_true", help="macOS: start portdeck at login, always on")
+    ap.add_argument("--uninstall", action="store_true", help="macOS: undo --install")
     args = ap.parse_args()
     if args.mcp:
         return run_mcp()
+    if args.install or args.uninstall:
+        return launch_agent(args.install, args.port)
 
     ALLOWED_HOSTS.update({f"127.0.0.1:{args.port}", f"localhost:{args.port}"})
     httpd = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)

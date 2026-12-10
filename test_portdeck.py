@@ -37,4 +37,11 @@ assert "start_server" in {t["name"] for t in r[2]["result"]["tools"]}
 assert json.loads(r[4]["result"]["content"][0]["text"])["status"] == "on", r[4]
 assert json.loads(r[5]["result"]["content"][0]["text"])["status"] == "off", r[5]
 assert r[6]["result"]["isError"] is True
+assert "add_server" in r[1]["result"]["instructions"]
+
+# add_server twice with same name or port updates instead of duplicating
+a = portdeck.add({"name": "api", "cmd": "x", "port": 9001})
+b = portdeck.add({"name": "API", "cmd": "y", "port": 9001})
+c = portdeck.add({"name": "renamed", "cmd": "z", "port": 9001})
+assert a["id"] == b["id"] == c["id"] and [s["name"] for s in portdeck.load()].count("renamed") == 1
 print("ok")
