@@ -18,23 +18,20 @@ python3 portdeck.py
 
 Your browser opens at `http://127.0.0.1:7979`.
 
-### Always on (macOS)
-
-So you never have to start portdeck yourself:
+### macOS menu bar app
 
 ```bash
-python3 portdeck.py --install
+./macos/build.sh        # needs Xcode Command Line Tools
+open build/portdeck.app # or move it to /Applications first
 ```
 
-portdeck now runs in the background from login on (launchd, restarted if it ever dies).
-Bookmark `http://127.0.0.1:7979` and open it whenever you like. Undo with `--uninstall`.
+A server icon appears in the menu bar. Click it to see and switch your servers; right-click for
+"Open in Browser", "Launch at Login" (off unless you turn it on) and "Quit" (stops the servers it started).
 
 Options:
 
 ```
 --port 7979     port for the portdeck page
---install       macOS: always on, starts at login
---uninstall     undo --install
 --no-browser    do not open the browser
 --keep          leave servers running when portdeck quits
 ```
@@ -95,7 +92,7 @@ python3 test_portdeck.py
 로컬 개발 서버를 한 페이지에서 켜고 끄는 도구. `python3 portdeck.py` 실행하면 브라우저가 열림.
 서버를 한 번 등록(이름·명령어·폴더·포트)하면 클릭으로 시작/중지/재시작, 로그 확인 가능.
 설치·의존성 없음. macOS·Linux 지원.
-`--install`로 한 번 설치하면 로그인할 때마다 자동으로 켜져 있음(macOS). 브라우저 즐겨찾기로 열기만 하면 됨.
+macOS 메뉴바 앱으로도 쓸 수 있음(`./macos/build.sh`). 아이콘 클릭으로 서버 켜고 끄기, 로그인 시 실행은 원할 때만 켬.
 `--mcp`로 AI에 연결하면 AI가 웹서버를 만들 때마다 이름·포트로 알아서 등록함.
 
 ## License

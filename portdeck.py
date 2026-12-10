@@ -7,6 +7,7 @@ Run:  python3 portdeck.py            then open http://127.0.0.1:7979
 import argparse
 import json
 import os
+import pwd
 import secrets
 import signal
 import subprocess
@@ -126,6 +127,11 @@ def signal_pid(pid, sig, group=False):
 
 # ---------- server control ----------
 
+def user_shell():
+    # Apps started from Finder get no $SHELL; fall back to the account's login shell.
+    return os.environ.get("SHELL") or pwd.getpwuid(os.getuid()).pw_shell or "/bin/sh"
+
+
 def start(s):
     with LOCK:
         p = PROCS.get(s["id"])
@@ -141,9 +147,9 @@ def start(s):
         with open(LOGS / f"{s['id']}.log", "ab") as log:
             log.write(f"\n--- portdeck: starting `{s['cmd']}` in {cwd} ---\n".encode())
             log.flush()
-            # login shell so PATH from your shell profile (nvm, pyenv, ...) is there
+            # interactive login shell, so PATH from your shell profile (nvm, pyenv, ...) is there
             PROCS[s["id"]] = subprocess.Popen(
-                [os.environ.get("SHELL", "/bin/sh"), "-lc", s["cmd"]],
+                [user_shell(), "-ilc", s["cmd"]],
                 cwd=cwd, env=env, stdin=subprocess.DEVNULL,
                 stdout=log, stderr=subprocess.STDOUT,
                 start_new_session=True,  # own process group, so stop kills the whole tree
@@ -562,51 +568,15 @@ setInterval(refresh, 2000);
 """
 
 
-LABEL = "io.github.portdeck"
-PLIST = Path.home() / "Library" / "LaunchAgents" / f"{LABEL}.plist"
-
-
-def launch_agent(install, port):
-    """Run portdeck in the background from login on, restarted if it dies (macOS launchd)."""
-    if sys.platform != "darwin":
-        sys.exit("--install is macOS only; on Linux use a systemd user service")
-    import plistlib
-    domain = f"gui/{os.getuid()}"
-    subprocess.run(["launchctl", "bootout", domain, str(PLIST)], capture_output=True)
-    if not install:
-        PLIST.unlink(missing_ok=True)
-        print("portdeck no longer starts at login")
-        return
-    HOME.mkdir(parents=True, exist_ok=True)
-    env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "SHELL": os.environ.get("SHELL", "/bin/zsh")}
-    if os.environ.get("PORTDECK_HOME"):
-        env["PORTDECK_HOME"] = os.environ["PORTDECK_HOME"]
-    PLIST.parent.mkdir(parents=True, exist_ok=True)
-    PLIST.write_bytes(plistlib.dumps({
-        "Label": LABEL,
-        "ProgramArguments": [sys.executable, os.path.abspath(__file__), "--no-browser", "--port", str(port)],
-        "EnvironmentVariables": env,  # launchd has a bare PATH; keep the one npm/python came from
-        "RunAtLoad": True,
-        "KeepAlive": True,
-        "StandardErrorPath": str(HOME / "portdeck.err.log"),
-    }))
-    subprocess.run(["launchctl", "bootstrap", domain, str(PLIST)], check=True)
-    print(f"portdeck is always on now: http://127.0.0.1:{port}  (undo: --uninstall)")
-
-
 def main():
     ap = argparse.ArgumentParser(description="Start and stop your localhost dev servers from one page.")
     ap.add_argument("--port", type=int, default=DEFAULT_PORT)
     ap.add_argument("--no-browser", action="store_true")
     ap.add_argument("--keep", action="store_true", help="leave servers running when portdeck quits")
     ap.add_argument("--mcp", action="store_true", help="run as an MCP server on stdio for AI assistants")
-    ap.add_argument("--install", action="store_true", help="macOS: start portdeck at login, always on")
-    ap.add_argument("--uninstall", action="store_true", help="macOS: undo --install")
     args = ap.parse_args()
     if args.mcp:
         return run_mcp()
-    if args.install or args.uninstall:
-        return launch_agent(args.install, args.port)
 
     ALLOWED_HOSTS.update({f"127.0.0.1:{args.port}", f"localhost:{args.port}"})
     httpd = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
