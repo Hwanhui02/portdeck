@@ -26,6 +26,29 @@ Options:
 --keep          leave servers running when portdeck quits
 ```
 
+## Let an AI assistant run your servers (MCP)
+
+portdeck is also an [MCP](https://modelcontextprotocol.io) server, so Claude Code, Claude Desktop, Cursor and other MCP clients can list, add, start, stop and restart your servers and read their logs.
+
+Claude Code:
+
+```bash
+claude mcp add portdeck -- python3 /path/to/portdeck.py --mcp
+```
+
+Other clients (JSON config):
+
+```json
+{ "mcpServers": { "portdeck": { "command": "python3", "args": ["/path/to/portdeck.py", "--mcp"] } } }
+```
+
+Then just ask: "start my api server", "why did web crash? check its log".
+
+Tools: `list_servers`, `list_ports`, `add_server`, `start_server`, `stop_server`, `restart_server`, `server_log`.
+The web page and the MCP mode share the same server list. Servers started by the AI keep running after the AI session ends; stop them from the page or ask the AI.
+
+Note: `add_server` + `start_server` means the AI can run shell commands on your machine. Only connect portdeck to assistants you would also let use your terminal.
+
 ## How it works
 
 - Servers are saved in `~/.config/portdeck/servers.json` (change with `PORTDECK_HOME`).
@@ -57,6 +80,7 @@ python3 test_portdeck.py
 로컬 개발 서버를 한 페이지에서 켜고 끄는 도구. `python3 portdeck.py` 실행하면 브라우저가 열림.
 서버를 한 번 등록(이름·명령어·폴더·포트)하면 클릭으로 시작/중지/재시작, 로그 확인 가능.
 설치·의존성 없음. macOS·Linux 지원.
+`--mcp`로 실행하면 Claude 같은 AI가 서버를 직접 등록·시작·중지할 수 있음.
 
 ## License
 

@@ -1,11 +1,40 @@
 """Run: python3 test_portdeck.py"""
-import portdeck
+import io
+import json
+import os
+import tempfile
 
+os.environ["PORTDECK_HOME"] = tempfile.mkdtemp()
+import portdeck  # noqa: E402  (must read PORTDECK_HOME at import)
+
+# lsof parsing
 out = "p100\ncnode\nf21\nn*:3000\nf22\nn[::1]:3000\np200\ncPython\nf3\nn127.0.0.1:8000\n"
-rows = portdeck.parse_lsof(out)
-assert rows == [
+assert portdeck.parse_lsof(out) == [
     {"pid": 100, "cmd": "node", "port": 3000, "addr": "*"},
     {"pid": 200, "cmd": "Python", "port": 8000, "addr": "127.0.0.1"},
-], rows
+]
 assert portdeck.parse_lsof("") == []
+
+# MCP round trip: handshake, list tools, add + start + stop a real server
+PORT = 8199
+msgs = [
+    {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}},
+    {"jsonrpc": "2.0", "method": "notifications/initialized"},
+    {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+    {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "add_server", "arguments": {
+        "name": "web", "cmd": "python3 -m http.server $PORT", "cwd": tempfile.gettempdir(), "port": PORT}}},
+    {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "start_server", "arguments": {"server": "web"}}},
+    {"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "stop_server", "arguments": {"server": "WEB"}}},
+    {"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "start_server", "arguments": {"server": "nope"}}},
+]
+sink = io.StringIO()
+portdeck.run_mcp(io.StringIO("".join(json.dumps(m) + "\n" for m in msgs)), sink)
+r = {x["id"]: x for x in map(json.loads, sink.getvalue().splitlines())}
+
+assert sorted(r) == [1, 2, 3, 4, 5, 6], "notification must get no reply"
+assert r[1]["result"]["serverInfo"]["name"] == "portdeck"
+assert "start_server" in {t["name"] for t in r[2]["result"]["tools"]}
+assert json.loads(r[4]["result"]["content"][0]["text"])["status"] == "on", r[4]
+assert json.loads(r[5]["result"]["content"][0]["text"])["status"] == "off", r[5]
+assert r[6]["result"]["isError"] is True
 print("ok")

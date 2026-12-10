@@ -12,6 +12,7 @@ import signal
 import subprocess
 import sys
 import threading
+import time
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -171,11 +172,105 @@ def add(body):
     if port is not None and not 0 < port < 65536:
         raise ValueError("port must be 1-65535")
     servers = load()
-    servers.append({
+    entry = {
         "id": secrets.token_hex(4), "name": name, "cmd": cmd,
         "cwd": str(body.get("cwd") or "").strip(), "port": port,
-    })
-    save(servers)
+    }
+    save(servers + [entry])
+    return entry
+
+
+# ---------- MCP (lets AI assistants drive portdeck) ----------
+
+def _tool(name, desc, props=None, required=()):
+    return {"name": name, "description": desc,
+            "inputSchema": {"type": "object", "properties": props or {}, "required": list(required)}}
+
+
+_SERVER = {"server": {"type": "string", "description": "server id or name"}}
+TOOLS = [
+    _tool("list_servers", "List registered localhost servers with status (on, starting, off), port and pid."),
+    _tool("list_ports", "List every process listening on a TCP port."),
+    _tool("add_server", "Register a dev server. Set port when known: status and stop rely on it.", {
+        "name": {"type": "string"},
+        "cmd": {"type": "string", "description": "shell command, e.g. npm run dev"},
+        "cwd": {"type": "string", "description": "project folder, e.g. ~/code/app"},
+        "port": {"type": "integer"},
+    }, ["name", "cmd"]),
+    _tool("start_server", "Start a registered server and wait until its port is listening.", _SERVER, ["server"]),
+    _tool("stop_server", "Stop a registered server.", _SERVER, ["server"]),
+    _tool("restart_server", "Restart a registered server.", _SERVER, ["server"]),
+    _tool("server_log", "Read the last lines of a server's log.",
+          dict(_SERVER, lines={"type": "integer", "description": "default 100"}), ["server"]),
+]
+
+
+def pick(key):
+    key = str(key or "").strip().lower()
+    for s in load():
+        if key in (s["id"], s["name"].lower()):
+            return s
+    raise ValueError(f"no server named {key!r}; call list_servers")
+
+
+def status_of(sid):
+    return next(x for x in state()["servers"] if x["id"] == sid)
+
+
+def mcp_call(name, a):
+    if name == "list_servers":
+        return state()["servers"]
+    if name == "list_ports":
+        return listening()
+    if name == "add_server":
+        return add(a)
+    if name not in ("start_server", "stop_server", "restart_server", "server_log"):
+        raise ValueError(f"unknown tool {name!r}")
+    s = pick(a.get("server"))
+    if name == "server_log":
+        return tail(s["id"], int(a.get("lines") or 100)) or "(empty log)"
+    if name != "start_server":
+        stop(s)
+    if name != "stop_server":
+        start(s)
+        for _ in range(40):  # up to 20s for the port to open
+            st = status_of(s["id"])
+            if st["status"] != "starting":
+                break
+            time.sleep(0.5)
+    return dict(status_of(s["id"]), log=tail(s["id"], 20))
+
+
+def run_mcp(stdin=sys.stdin, stdout=sys.stdout):
+    """MCP over stdio: newline-delimited JSON-RPC 2.0. Servers it starts keep running after it exits."""
+    for line in stdin:
+        try:
+            msg = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        mid, method, p = msg.get("id"), msg.get("method"), msg.get("params") or {}
+        if mid is None:  # notification, no reply
+            continue
+        reply = {"jsonrpc": "2.0", "id": mid}
+        if method == "initialize":
+            reply["result"] = {"protocolVersion": p.get("protocolVersion", "2025-06-18"),
+                               "capabilities": {"tools": {}},
+                               "serverInfo": {"name": "portdeck", "version": "0.2.0"}}
+        elif method == "ping":
+            reply["result"] = {}
+        elif method == "tools/list":
+            reply["result"] = {"tools": TOOLS}
+        elif method == "tools/call":
+            try:
+                out = mcp_call(p.get("name"), p.get("arguments") or {})
+                text = out if isinstance(out, str) else json.dumps(out, indent=2, ensure_ascii=False)
+                reply["result"] = {"content": [{"type": "text", "text": text}]}
+            except (ValueError, TypeError) as e:
+                reply["result"] = {"content": [{"type": "text", "text": str(e)}], "isError": True}
+        else:
+            reply["error"] = {"code": -32601, "message": f"unknown method {method}"}
+        stdout.write(json.dumps(reply, ensure_ascii=False) + "\n")
+        stdout.flush()
 
 
 # ---------- http ----------
@@ -418,7 +513,10 @@ def main():
     ap.add_argument("--port", type=int, default=7777)
     ap.add_argument("--no-browser", action="store_true")
     ap.add_argument("--keep", action="store_true", help="leave servers running when portdeck quits")
+    ap.add_argument("--mcp", action="store_true", help="run as an MCP server on stdio for AI assistants")
     args = ap.parse_args()
+    if args.mcp:
+        return run_mcp()
 
     ALLOWED_HOSTS.update({f"127.0.0.1:{args.port}", f"localhost:{args.port}"})
     httpd = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
