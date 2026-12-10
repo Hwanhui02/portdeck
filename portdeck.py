@@ -308,7 +308,7 @@ def state():
             "exit": p.returncode if p and not alive else None,
             "busy_by": on_port[0]["name"] if status == "busy" else None,
         })
-    servers.sort(key=lambda x: (x["status"] == "off", x["name"].lower()))  # running first
+    servers.sort(key=lambda x: (x.get("port") or 99999, x["name"].lower()))  # by port; no port last
     return {"servers": servers, "ports": ports}
 
 
