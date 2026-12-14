@@ -66,6 +66,7 @@ Note: `add_server` + `start_server` means the AI can run shell commands on your 
 
 ## How it works
 
+- Scripts can use it without the page: `python3 portdeck.py --call list_servers`, `--call start_server NAME`, `--call stop_server NAME`.
 - Servers are saved in `~/.config/portdeck/servers.json` (change with `PORTDECK_HOME`).
 - Logs go to `~/.config/portdeck/logs/<id>.log`.
 - Each command runs in your login shell (`$SHELL -lc`), so `npm`, `nvm`, `pyenv` and friends work as in your terminal.

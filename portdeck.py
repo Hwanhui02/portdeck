@@ -237,10 +237,26 @@ def user_shell():
     return os.environ.get("SHELL") or pwd.getpwuid(os.getuid()).pw_shell or "/bin/sh"
 
 
+def born(pid):
+    """Start time of a process. Tells a reused pid from the one we started."""
+    return subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
+
+
+def started_pid(sid):
+    """pid of the server's process if portdeck (any instance) started it and it still runs."""
+    p = PROCS.get(sid)
+    if p:
+        return p.pid if p.poll() is None else None
+    try:
+        pid, when = (LOGS / f"{sid}.pid").read_text().split(" ", 1)
+        return int(pid) if born(pid) == when else None
+    except (FileNotFoundError, ValueError):
+        return None
+
+
 def start(s):
     with LOCK:
-        p = PROCS.get(s["id"])
-        if p and p.poll() is None:
+        if started_pid(s["id"]):
             return
         cwd = os.path.expanduser(s.get("cwd") or "~")
         if not os.path.isdir(cwd):
@@ -263,22 +279,28 @@ def start(s):
                 stdout=log, stderr=subprocess.STDOUT,
                 start_new_session=True,  # own process group, so stop kills the whole tree
             )
+        pid = PROCS[s["id"]].pid
+        (LOGS / f"{s['id']}.pid").write_text(f"{pid} {born(pid)}")
 
 
 def stop(s):
     with LOCK:
+        pid = started_pid(s["id"])
         p = PROCS.pop(s["id"], None)
-    if p and p.poll() is None:
-        signal_pid(p.pid, signal.SIGTERM, group=True)
-        try:
-            p.wait(5)
-        except subprocess.TimeoutExpired:
-            signal_pid(p.pid, signal.SIGKILL, group=True)
-            p.wait()
-    # Started outside portdeck (or a child escaped the group): stop whoever holds the port.
+        (LOGS / f"{s['id']}.pid").unlink(missing_ok=True)
+    if pid:
+        signal_pid(pid, signal.SIGTERM, group=True)
+        for _ in range(100):  # 20 s: scripts with a TERM trap (docker compose stop) need time
+            if (p.poll() is not None) if p else not born(pid):
+                break
+            time.sleep(0.2)
+        else:
+            signal_pid(pid, signal.SIGKILL, group=True)
+    # Started outside portdeck (or a child escaped the group): stop the port holder,
+    # but only one running in this server's folder. Never another project's server.
     if s.get("port"):
         for r in listening():
-            if r["port"] == s["port"]:
+            if r["port"] == s["port"] and (not s.get("cwd") or norm(r["cwd"]) == norm(s["cwd"])):
                 signal_pid(r["pid"], signal.SIGTERM)
 
 
@@ -288,7 +310,8 @@ def state():
     servers = []
     for s in load():
         p = PROCS.get(s["id"])
-        alive = bool(p and p.poll() is None)
+        pid = started_pid(s["id"])
+        alive = bool(pid)
         on_port = [r for r in ports if s.get("port") and r["port"] == s["port"]]
         # the port only counts as this server if the listener runs in this server's folder
         mine = [r for r in on_port if alive or not s.get("cwd") or norm(r["cwd"]) == norm(s["cwd"])]
@@ -304,7 +327,7 @@ def state():
         servers.append({
             **s,
             "status": status,
-            "pid": hit["pid"] if hit else (p.pid if alive else None),
+            "pid": hit["pid"] if hit else pid,
             "exit": p.returncode if p and not alive else None,
             "busy_by": on_port[0]["name"] if status == "busy" else None,
         })
@@ -753,10 +776,18 @@ def main():
     ap.add_argument("--port", type=int, default=DEFAULT_PORT)
     ap.add_argument("--no-browser", action="store_true")
     ap.add_argument("--keep", action="store_true", help="leave servers running when portdeck quits")
+    ap.add_argument("--call", nargs="+", metavar=("TOOL", "SERVER"),
+                    help="run one MCP tool and print JSON, e.g. --call list_servers, --call start_server blog")
     ap.add_argument("--mcp", action="store_true", help="run as an MCP server on stdio for AI assistants")
     args = ap.parse_args()
     if args.mcp:
         return run_mcp()
+    if args.call:
+        try:
+            out = mcp_call(args.call[0], {"server": args.call[1]} if args.call[1:] else {})
+        except ValueError as e:
+            sys.exit(str(e))
+        return print(json.dumps(out, ensure_ascii=False))
 
     ALLOWED_HOSTS.update({f"127.0.0.1:{args.port}", f"localhost:{args.port}"})
     httpd = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)

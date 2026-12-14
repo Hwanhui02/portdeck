@@ -69,4 +69,22 @@ try:
 except ValueError as e:
     assert "belongs to one" in str(e)
 assert portdeck.free_port(9100) == 9101
+
+# another process (CLI, app) sees and stops a server this one started; stop leaves other folders alone
+import socket, subprocess, sys, time
+srv = portdeck.add({"name": "pidfile", "cmd": "python3 -m http.server 8197", "cwd": "/tmp", "port": 8197})
+portdeck.start(srv)
+p = portdeck.PROCS.pop(srv["id"])
+assert portdeck.started_pid(srv["id"]) == p.pid
+for _ in range(50):
+    if portdeck.status_of(srv["id"])["status"] == "on":
+        break
+    time.sleep(0.2)
+out = subprocess.run([sys.executable, "portdeck.py", "--call", "list_servers"], capture_output=True, text=True).stdout
+assert [s for s in json.loads(out) if s["name"] == "pidfile"][0]["status"] == "on", out
+portdeck.stop(dict(srv, id="other", cwd="/usr"))  # same port, different folder
+assert p.poll() is None, "stopped another folder's server"
+portdeck.stop(srv)
+p.wait(5)
+assert portdeck.status_of(srv["id"])["status"] == "off"
 print("ok")
